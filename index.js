@@ -135,7 +135,13 @@ function route(path, methods, handler) {
       try {
         await handler(req, res);
       } catch (error) {
-        writeJson(res, 200, { ok: false, message: String(error?.message ?? error) });
+        // 这里再兜一层：handler 往往已经把响应写完了，二次写会直接抛。
+        // route.handler 是 async，逃出去的 throw 就是 unhandledRejection。
+        try {
+          writeJson(res, 200, { ok: false, message: String(error?.message ?? error) });
+        } catch {
+          /* 响应已结束或连接已断 */
+        }
       }
     },
   };
@@ -220,10 +226,34 @@ export function apply(ctx, config) {
     logger: { warn: (m) => log('warn', m) },
   });
 
+  // 拿不到登录态时绝不抛错：这个函数由反代在 HTTP 请求路径里同步调用，
+  // 抛错会升级成 unhandledRejection / uncaughtException，把宿主 DSH 主进程带崩。
+  // 返回空串即可，反代会回一个明确的 missing_cookie 错误响应。
   const getCookie = () => {
-    const hit = cookies.get();
-    if (!hit.cookie) throw new Error('没有可用的豆包登录态（cookie）');
-    return hit.cookie;
+    try {
+      const hit = cookies.get();
+      return hit.cookie || '';
+    } catch (error) {
+      log('warn', `读取登录态失败（已降级为空 cookie）：${String(error?.message ?? error)}`);
+      return '';
+    }
+  };
+
+  /** 从 settings 里摘掉本插件的 provider（反代起不来或插件卸载时用）。 */
+  const removeProvider = async () => {
+    const settings = ctx.get('settings');
+    if (settings === undefined) return { removed: false };
+    const ns = cfg.injectInto;
+    const descriptor = (settings.describe?.() ?? []).find((row) => row.ns === ns);
+    if (descriptor === undefined) return { removed: false };
+    const providers = descriptor.value?.providers;
+    if (!providers || providers[cfg.providerId] === undefined) return { removed: false };
+    const next = { ...providers };
+    delete next[cfg.providerId];
+    await settings.update(ns, { providers: next }, descriptor.revision);
+    state.injected = false;
+    log('info', `已移除 provider "${cfg.providerId}"（反代不可用）`);
+    return { removed: true };
   };
 
   const injectProvider = async () => {
@@ -266,14 +296,21 @@ export function apply(ctx, config) {
         state.injected = false;
         state.injectError = String(error?.message ?? error);
         if (attempt < 10 && state.relay !== null) {
-          setTimeout(() => { void tick(); }, 1000 * attempt);
+          setTimeout(() => { safeTick(); }, 1000 * attempt);
           return;
         }
         state.manualPatch = state.relay === null ? '' : manualPatch(cfg, state.relay.baseURL);
         log('warn', `provider 注入失败：${state.injectError}`);
       }
     };
-    setTimeout(() => { void tick(); }, 400);
+    // 注入只是「锦上添花」：它失败绝不能让宿主进程退出，所以每一层都吞掉。
+    const safeTick = () => {
+      tick().catch((error) => {
+        state.injectError = String(error?.message ?? error);
+        log('warn', `provider 注入异常（已忽略）：${state.injectError}`);
+      });
+    };
+    setTimeout(safeTick, 400);
   };
 
   const boot = async () => {
@@ -333,10 +370,22 @@ export function apply(ctx, config) {
     } catch (error) {
       state.error = String(error?.message ?? error);
       log('warn', `反代启动失败：${state.error}`);
+      // 反代没起来时，把上一轮写进 settings 的 provider 拔掉，
+      // 否则模型下拉里会留一个永远连不上的「豆包 · 客户端」。
+      try {
+        await removeProvider();
+      } catch (cleanupError) {
+        log('warn', `清理残留 provider 失败：${String(cleanupError?.message ?? cleanupError)}`);
+      }
     }
   };
 
-  const bootPromise = boot();
+  // boot() 内部已经全部兜住了，这里再接一层：插件加载阶段的 rejection
+  // 一旦逃到宿主就是致命错误，而它只该降级成「反代不可用」。
+  const bootPromise = boot().catch((error) => {
+    state.error = String(error?.message ?? error);
+    log('warn', `反代启动异常（已隔离）：${state.error}`);
+  });
 
   const statusHandler = async (_req, res) => {
     const relay = state.relay;
@@ -554,7 +603,10 @@ export function apply(ctx, config) {
           /* 已卸载 */
         }
       }
-      void state.relay?.close?.();
+      // close() 是 async：不接 catch 的话插件卸载时会留下 unhandledRejection。
+      Promise.resolve(state.relay?.close?.()).catch((error) => {
+        log('warn', `关闭反代失败（已忽略）：${String(error?.message ?? error)}`);
+      });
       state.relay = null;
     };
   });

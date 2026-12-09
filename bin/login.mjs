@@ -13,14 +13,13 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { writeFileSync, mkdirSync } from 'node:fs';
+import { writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { looksUsable, parseCookieIds } from '../lib/cookie.js';
 
 const HERE = dirname(dirname(fileURLToPath(import.meta.url)));
 const DATA_FILE = join(HERE, '.data', 'doubao-cookies.json');
-const DOUBAO_EXE = 'D:\\Doubao\\app\\Doubao.exe';
 
 const args = process.argv.slice(2);
 const flag = (name) => args.includes(name);
@@ -28,6 +27,98 @@ const value = (name, fallback) => {
   const index = args.indexOf(name);
   return index >= 0 && args[index + 1] ? args[index + 1] : fallback;
 };
+
+/**
+ * 找到豆包客户端 Doubao.exe 的真实路径。
+ * 顺序：--exe 参数 > 环境变量 DOUBAO_EXE > 注册表 HKCU\SOFTWARE\Doubao\ThirdParty >
+ *       正在运行的进程 > 注册表 Uninstall > 常见安装路径。
+ *
+ * 权威键：豆包安装器在任何 PC 上都会写 HKCU\SOFTWARE\Doubao（根键，非子键）：
+ *   InstallDir=E:\Doubao  ExeFileName=Doubao.exe  DataDir=...\User Data  Version=2.x
+ * exe 实际位于 <InstallDir>\app\<ExeFileName>。原版把路径硬编码成
+ * D:\Doubao\app\Doubao.exe，装在别处时带调试端口重启直接失败。
+ */
+function findDoubaoExe() {
+  const fromArg = value('--exe', '');
+  if (fromArg && existsSync(fromArg)) return resolve(fromArg);
+  const fromEnv = process.env.DOUBAO_EXE;
+  if (fromEnv && existsSync(fromEnv)) return resolve(fromEnv);
+
+  // ① 权威注册表键：HKCU\SOFTWARE\Doubao 根键（所有 PC 都有）
+  try {
+    const stdout = execFileSync('reg', [
+      'query', 'HKCU\\SOFTWARE\\Doubao',
+      '/v', 'InstallDir',
+    ], { encoding: 'utf8', timeout: 10_000 });
+    const dir = (stdout.match(/REG_SZ\s+(.+?)\s*$/m) ?? [])[1]?.trim();
+    const exeName = (() => {
+      try {
+        const out = execFileSync('reg', [
+          'query', 'HKCU\\SOFTWARE\\Doubao',
+          '/v', 'ExeFileName',
+        ], { encoding: 'utf8', timeout: 10_000 });
+        return (out.match(/REG_SZ\s+(.+?)\s*$/m) ?? [])[1]?.trim() || 'Doubao.exe';
+      } catch {
+        return 'Doubao.exe';
+      }
+    })();
+    if (dir) {
+      // 豆包 2.x：exe 在 <InstallDir>\app\；兼容老版本直接放根目录的布局
+      for (const candidate of [join(dir, 'app', exeName), join(dir, exeName)]) {
+        if (existsSync(candidate)) return candidate;
+      }
+    }
+  } catch {
+    /* 键不存在或查询失败，继续往下找 */
+  }
+
+  // ② 正在运行的进程路径
+  try {
+    const stdout = execFileSync('powershell', [
+      '-NoProfile', '-Command',
+      `(Get-Process Doubao -ErrorAction Stop | Where-Object { $_.Path } | Select-Object -First 1).Path`,
+    ], { encoding: 'utf8', timeout: 10_000 }).trim();
+    if (stdout && existsSync(stdout)) return stdout;
+  } catch {
+    /* 豆包没在跑或查询失败，继续往下找 */
+  }
+
+  // ③ 注册表卸载信息（HKCU Uninstall，DisplayIcon 指向 icon.ico）
+  try {
+    const stdout = execFileSync('powershell', [
+      '-NoProfile', '-Command',
+      [
+        "$keys = @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*')",
+        "$item = Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like '*豆包*' -or $_.DisplayName -like '*Doubao*' } | Select-Object -First 1",
+        "if ($item) { ($item.DisplayIcon -replace ',\\d+$',''), $item.InstallLocation, $item.UninstallString | Where-Object { $_ } | Select-Object -First 1 }",
+      ].join('; '),
+    ], { encoding: 'utf8', timeout: 10_000 }).trim();
+    if (stdout) {
+      const candidate = stdout.trim().replace(/^"|"$/g, '').replace(/,\\d+$/, '').trim();
+      // DisplayIcon / UninstallString 都指向安装根目录下的文件，取其目录再找 app\Doubao.exe
+      for (const base of [dirname(candidate), candidate]) {
+        if (existsSync(join(base, 'app', 'Doubao.exe'))) return join(base, 'app', 'Doubao.exe');
+        if (existsSync(join(base, 'Doubao.exe'))) return join(base, 'Doubao.exe');
+      }
+    }
+  } catch {
+    /* 注册表查询失败，继续 */
+  }
+
+  // ④ 常见安装路径兜底
+  const candidates = [
+    'E:\\Doubao\\app\\Doubao.exe',
+    'D:\\Doubao\\app\\Doubao.exe',
+    'C:\\Program Files\\Doubao\\app\\Doubao.exe',
+    'C:\\Program Files (x86)\\Doubao\\app\\Doubao.exe',
+    join(process.env.LOCALAPPDATA ?? '', 'Doubao', 'app', 'Doubao.exe'),
+    join(process.env.LOCALAPPDATA ?? '', 'Programs', 'Doubao', 'app', 'Doubao.exe'),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && existsSync(candidate)) return candidate;
+  }
+  return '';
+}
 
 const port = Number(value('--port', '9222'));
 const allowRestart = !flag('--no-restart');
@@ -43,7 +134,7 @@ async function cdpTargets(p) {
   }
 }
 
-function restartDoubao() {
+function restartDoubao(exePath) {
   console.log('→ 豆包客户端没有开调试端口，正在带 --remote-debugging-port 重启…');
   try {
     execFileSync('taskkill', ['/F', '/IM', 'Doubao.exe'], { stdio: 'ignore' });
@@ -53,7 +144,7 @@ function restartDoubao() {
   execFileSync('powershell', [
     '-NoProfile',
     '-Command',
-    `Start-Process -FilePath '${DOUBAO_EXE}' -ArgumentList '--remote-debugging-port=${port}','--remote-allow-origins=*'`,
+    `Start-Process -FilePath '${exePath}' -ArgumentList '--remote-debugging-port=${port}','--remote-allow-origins=*'`,
   ], { stdio: 'ignore' });
 }
 
@@ -119,7 +210,14 @@ function pickCookieDomain(cookie) {
 async function main() {
   let targets = await cdpTargets(port);
   if (targets === null && allowRestart) {
-    restartDoubao();
+    const exePath = findDoubaoExe();
+    if (!exePath) {
+      console.error('✗ 找不到 Doubao.exe：请用 --exe 指定路径，或设置环境变量 DOUBAO_EXE');
+      console.error('  例如：node bin/login.mjs --exe "E:\\Doubao\\app\\Doubao.exe"');
+      process.exit(1);
+    }
+    console.log(`→ 使用豆包客户端：${exePath}`);
+    restartDoubao(exePath);
     for (let i = 0; i < 30; i += 1) {
       await sleep(1000);
       targets = await cdpTargets(port);
@@ -128,7 +226,7 @@ async function main() {
   }
   if (targets === null) {
     console.error(`✗ 连不上豆包客户端调试端口 127.0.0.1:${port}`);
-    console.error('  先启动：Start-Process "D:\\Doubao\\app\\Doubao.exe" -ArgumentList "--remote-debugging-port=9222"');
+    console.error(`  手动启动：Start-Process "${findDoubaoExe() || 'E:\\Doubao\\app\\Doubao.exe'}" -ArgumentList "--remote-debugging-port=${port}"`);
     process.exit(1);
   }
 

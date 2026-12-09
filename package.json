@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-llm-doubao",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "type": "module",
   "description": "把豆包桌面客户端的全部模型反代成本地 OpenAI 兼容端点，并自动注入 DSH Desktop 的模型列表；设置里可勾选显示哪些模型。",
   "license": "MIT",

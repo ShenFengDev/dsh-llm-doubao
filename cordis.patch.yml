@@ -4,7 +4,7 @@
       config:
         host: 127.0.0.1
         port: 8790
-        cookieFile: F:\杂项\dsh-llm-doubao\.data\doubao-cookies.json
+        cookieFile: ''  # 留空 = 插件目录 .data/doubao-cookies.json（bin/login.mjs 导出位置）
         cookieEnv: DOUBAO_COOKIE
         providerId: doubao
         displayName: 豆包 · 客户端
